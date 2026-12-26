@@ -57,6 +57,7 @@ typedef struct Page {
     cef_rect_t popup_at;
     int pictures;
     bool hidden;  // a page without a window of its own, put away by Steam
+    _Atomic bool closed;  // late calls keep the page, but must not keep or recreate its pictures
 } Page;
 static Page *pages[128];
 
@@ -82,7 +83,7 @@ static cef_rect_t rect_of(Page *p) {  // on the screen, from its top left corner
 }
 static void place(Page *p) {  // main thread
     CALayer *l = (__bridge CALayer *)p->layer, *q = (__bridge CALayer *)p->popup;
-    if (!placed(p)) { [l removeFromSuperlayer]; return; }
+    if (p->closed || !placed(p)) { [l removeFromSuperlayer]; return; }
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     cef_rect_t at = rect_of(p);
     l.frame = CGRectMake(at.x, at.y, at.width, at.height);
@@ -127,6 +128,7 @@ static void CEF_CALLBACK on_popup_size(cef_render_handler_t *h, cef_browser_t *b
 static void CEF_CALLBACK on_paint(cef_render_handler_t *h, cef_browser_t *b, cef_paint_element_type_t type, size_t n, const cef_rect_t *dirty,
                                   const void *pixels, int w, int height) {
     Page *p = (Page *)h;
+    if (p->closed) { RELEASE(b); return; }
     if (!p->pictures && p->window) { drawn = true; valve_works(); }
     if (!p->pictures++) probe_log("page %d: first picture, %dx%d, window %u", b->get_identifier(b), w, height, p->window ? p->window->id : 0);
     CFDataRef data = CFDataCreate(NULL, pixels, (CFIndex)w * height * 4);
@@ -137,7 +139,7 @@ static void CEF_CALLBACK on_paint(cef_render_handler_t *h, cef_browser_t *b, cef
     CFRelease(space); CFRelease(from); CFRelease(data);
     dispatch_async(dispatch_get_main_queue(), ^{
         [CATransaction begin]; [CATransaction setDisableActions:YES];
-        ((__bridge CALayer *)(type == PET_POPUP ? p->popup : p->layer)).contents = (__bridge id)image;
+        if (!p->closed) ((__bridge CALayer *)(type == PET_POPUP ? p->popup : p->layer)).contents = (__bridge id)image;
         [CATransaction commit];
         CGImageRelease(image);
     });
@@ -163,6 +165,7 @@ int page_frames(double *times, int max) {
 static void CEF_CALLBACK on_accelerated_paint(cef_render_handler_t *h, cef_browser_t *b, cef_paint_element_type_t type, size_t n,
                                               const cef_rect_t *dirty, const cef_accelerated_paint_info_t *info) {
     Page *p = (Page *)h;
+    if (p->closed) { RELEASE(b); return; }
     IOSurfaceRef from = info->shared_texture_io_surface;
     size_t w = from ? IOSurfaceGetWidth(from) : 0, height = from ? IOSurfaceGetHeight(from) : 0;
     if (!p->pictures && p->window) { drawn = true; valve_works(); }
@@ -181,7 +184,7 @@ static void CEF_CALLBACK on_accelerated_paint(cef_render_handler_t *h, cef_brows
             to.contentsGravity = kCAGravityResize; to.drawableSize = CGSizeMake(w, height);
             p->metal[type == PET_POPUP] = CFBridgingRetain(to);
             CALayer *in = (__bridge CALayer *)(type == PET_POPUP ? p->popup : p->layer);
-            dispatch_async(dispatch_get_main_queue(), ^{ [in insertSublayer:to atIndex:0]; place(p); });
+            dispatch_async(dispatch_get_main_queue(), ^{ if (!p->closed) { [in insertSublayer:to atIndex:0]; place(p); } });
         }
         if (to.drawableSize.width != w || to.drawableSize.height != height) to.drawableSize = CGSizeMake(w, height);
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:height mipmapped:NO];
@@ -342,12 +345,22 @@ static void CEF_CALLBACK my_before_close(cef_life_span_handler_t *self, cef_brow
     cef_client_t *c = client_of(b, &host);
     Page *p = page_of_client(c);
     if (p) {
+        p->closed = true;  // render and close callbacks share CEF's UI thread
         cef_browser_host_t *h = p->host;
         p->host = NULL; p->client = NULL;
         if (p->window) p->window->page = NULL;
         p->window = NULL; ((__bridge PageView *)p->view).superview = nil;
         for (int i = 0; i < 128; i++) if (pages[i] == p) pages[i] = NULL;
-        dispatch_async(dispatch_get_main_queue(), ^{ place(p); });  // the few bytes of the page itself stay: late calls may still come
+        dispatch_async(dispatch_get_main_queue(), ^{
+            place(p);
+            // The page and its ordinary layers stay for late calls, but their large backing stores do not.
+            ((__bridge CALayer *)p->layer).contents = nil;
+            ((__bridge CALayer *)p->popup).contents = nil;
+            for (int i = 0; i < 2; i++) if (p->metal[i]) {
+                [(__bridge CALayer *)p->metal[i] removeFromSuperlayer];
+                CFRelease(p->metal[i]); p->metal[i] = NULL;
+            }
+        });
         RELEASE(h);
     }
     RELEASE(host); RELEASE(c);
