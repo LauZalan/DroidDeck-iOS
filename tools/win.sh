@@ -3,7 +3,10 @@
 cd "$(dirname "$0")/.." || exit 1
 export PYMOBILEDEVICE3_UDID=$(cat .phone) NO_COLOR=1; P=./venv/Scripts/pymobiledevice3.exe; B=$(cat .phone-app)
 [ "$1" = off ] && { timeout 30 $P apps rm $B Documents/windows.txt; exit; }
-printf '%s\n' "$2" "$3" "$4" "${@:5}" > windows.txt; timeout 30 $P apps push $B windows.txt Documents/windows.txt >/dev/null
+extra=("${@:5}"); foreground_set=false
+for setting in "${extra[@]}"; do [[ $setting == MADEIRA_INPUT_FOREGROUND=* ]] && foreground_set=true; done
+$foreground_set || extra+=(MADEIRA_INPUT_FOREGROUND=1)
+printf '%s\n' "$2" "$3" "$4" "${extra[@]}" > windows.txt; timeout 30 $P apps push $B windows.txt Documents/windows.txt >/dev/null
 bash dev.sh run "$1" >/dev/null 2>&1
 timeout 30 $P apps pull $B Documents/madeira-log.txt logs/madeira-log.txt >/dev/null 2>&1
 tr -d '\000' < logs/jit.log | tail -4 | cut -c1-300

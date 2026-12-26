@@ -229,6 +229,8 @@ __attribute__((visibility("default"))) bool windows_start(const char *files, con
         snprintf(name, sizeof name, "%.*s", (int)(is - env[i]), env[i]);
         if (!getenv(name) && strncmp(name, "DYLD_", 5)) setenv(name, is + 1, 1);
     }
+    // Direct launches lack Steam's foreground activation. Without a Windows foreground window, touches reach Wine but clicks have no target.
+    if (!client) setenv("MADEIRA_INPUT_FOREGROUND", "1", 0);
     setenv("MADEIRA_EXE", program, 1);
     setenv("USER", "steamuser", 1);  // Windows' user has this name in Proton, and Steam keeps the saves of its cloud there
     // The controller is also a HID device (xbox_pad.py), with the numbers that Proton gives it.
