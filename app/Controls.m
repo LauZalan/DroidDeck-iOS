@@ -19,7 +19,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static void (*show_game)(int state);  // set while a game runs
 static bool game_shown;
-extern void cef_host_compose(int state);  // CefHost.m
+extern void cef_host_compose(int state), cef_host_wake(void);  // CefHost.m
 extern void steam_page_run(const char *script);  // CefHost.m
 
 // The reader can miss a release or a whole game. Track ownership at the transition.
@@ -50,10 +50,14 @@ static void transfer_input(bool game) {
 }
 
 static int16_t larger(int16_t a, int16_t b) { return abs(a) > abs(b) ? a : b; }
+// Steam's pages are put away under a game (CefHost.m); these buttons will want them.
+static bool wakes(Pad was, Pad now) { return (now.low & ~was.low & PAD_STEAM) || (now.high & ~was.high & PAD_HIGH_QUICK); }
 static void publish(void) {
     pthread_mutex_lock(&lock);
+    bool wake = wakes(together, on_screen);
     if (memcmp(&on_screen, &together, sizeof together)) { together = on_screen; release_neutral(together); changes++; pthread_cond_broadcast(&changed); }
     pthread_mutex_unlock(&lock);
+    if (wake) cef_host_wake();
 }
 static unsigned read_for(Pad *now, bool direct) {
     pthread_mutex_lock(&lock);
@@ -114,8 +118,10 @@ static void read_real(GCExtendedGamepad *g) {
     p.lx = axis(g.leftThumbstick.xAxis.value); p.ly = axis(g.leftThumbstick.yAxis.value);
     p.rx = axis(g.rightThumbstick.xAxis.value); p.ry = axis(g.rightThumbstick.yAxis.value);
     pthread_mutex_lock(&lock);
+    bool wake = wakes(real, p);
     real = p;
     pthread_mutex_unlock(&lock);
+    if (wake) cef_host_wake();
 }
 static void follow(GCController *c) {
     GCExtendedGamepad *g = c.extendedGamepad;

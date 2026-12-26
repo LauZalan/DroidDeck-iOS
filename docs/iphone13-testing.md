@@ -110,6 +110,21 @@ Steam prefix, installed Wine and personal saves intact. Further optimization
 requires these measurements; the first runs on the installed build are pilots,
 not evidence of savings from the unbuilt patch.
 
+## Steam under a game
+
+Three seconds after a game covers Steam, `cover` in `app/CefHost.m` hides Steam's
+pages from Chromium, drops their pictures, and asks Chromium to collect garbage
+and give memory back. The page that runs Steam's scripts is left alone. Steam's
+buttons, a message or a menu bring the pages back. `probe.log` has `cover:` lines
+with the footprint before and 5 s after, and whether Chromium took both requests.
+The game loads meanwhile, so that pair is not the saving by itself. To compare,
+run the same game twice, once with an empty `Documents/steamstays.txt`, which
+leaves Steam as it was. The savings have not been measured yet.
+
+Check on the phone: Steam's menu and quick menu (touch and a real controller,
+also after more than 5 minutes of play), an achievement or friend message over
+the game, Steam's keyboard, leaving the game, and starting a second game.
+
 ## Installed-build pilot evidence (2026-12-26)
 
 | Capture | Samples / span | Sampled peak footprint | Counter write delta | Outcome |

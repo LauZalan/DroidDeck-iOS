@@ -9,6 +9,7 @@ static int route=-1;
 EX int steam_input_pad(int number, uint8_t *out){memset(out,0,20);return route;}
 void steam_page_run(const char *s){}
 void cef_host_compose(int state){}
+void cef_host_wake(void) {}
 void gamescope_start(UIWindow *w){}
 void gamescope_compose(bool game,int state){}
 static void show(int state){controls_game(show,state);}

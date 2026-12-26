@@ -60,6 +60,8 @@ typedef struct Page {
     _Atomic bool closed;  // late calls keep the page, but must not keep or recreate its pictures
 } Page;
 static Page *pages[128];
+static os_unfair_lock page_lock = OS_UNFAIR_LOCK_INIT;  // for a page's host and metal, which Chromium's thread and the main one both change
+static atomic_bool covered;  // a game covers Steam: no page paints or keeps pictures, whatever Steam wants (cover)
 
 #define RELEASE(p) do { if (p) (p)->base.release(&(p)->base); } while (0)
 static void CEF_CALLBACK keep(cef_base_ref_counted_t *b) {}
@@ -90,6 +92,17 @@ static void place(Page *p) {  // main thread
     l.hidden = p->window ? p->window->flags & W_HIDDEN : p->hidden;
     q.frame = CGRectMake(p->popup_at.x, p->popup_at.y, p->popup_at.width, p->popup_at.height);
     for (int i = 0; i < 2; i++) ((__bridge CALayer *)p->metal[i]).frame = (i ? q : l).bounds;
+    [CATransaction commit];
+}
+static void drop_pictures(Page *p) {  // main thread
+    CFTypeRef metal[2];
+    os_unfair_lock_lock(&page_lock);
+    for (int i = 0; i < 2; i++) { metal[i] = p->metal[i]; p->metal[i] = NULL; }
+    os_unfair_lock_unlock(&page_lock);
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    ((__bridge CALayer *)p->layer).contents = nil;
+    ((__bridge CALayer *)p->popup).contents = nil;
+    for (int i = 0; i < 2; i++) if (metal[i]) { [(__bridge CALayer *)metal[i] removeFromSuperlayer]; CFRelease(metal[i]); }
     [CATransaction commit];
 }
 static void CEF_CALLBACK get_view_rect(cef_render_handler_t *h, cef_browser_t *b, cef_rect_t *r) {
@@ -128,7 +141,7 @@ static void CEF_CALLBACK on_popup_size(cef_render_handler_t *h, cef_browser_t *b
 static void CEF_CALLBACK on_paint(cef_render_handler_t *h, cef_browser_t *b, cef_paint_element_type_t type, size_t n, const cef_rect_t *dirty,
                                   const void *pixels, int w, int height) {
     Page *p = (Page *)h;
-    if (p->closed) { RELEASE(b); return; }
+    if (p->closed || covered) { RELEASE(b); return; }
     if (!p->pictures && p->window) { drawn = true; valve_works(); }
     if (!p->pictures++) probe_log("page %d: first picture, %dx%d, window %u", b->get_identifier(b), w, height, p->window ? p->window->id : 0);
     CFDataRef data = CFDataCreate(NULL, pixels, (CFIndex)w * height * 4);
@@ -139,7 +152,7 @@ static void CEF_CALLBACK on_paint(cef_render_handler_t *h, cef_browser_t *b, cef
     CFRelease(space); CFRelease(from); CFRelease(data);
     dispatch_async(dispatch_get_main_queue(), ^{
         [CATransaction begin]; [CATransaction setDisableActions:YES];
-        if (!p->closed) ((__bridge CALayer *)(type == PET_POPUP ? p->popup : p->layer)).contents = (__bridge id)image;
+        if (!p->closed && !covered) ((__bridge CALayer *)(type == PET_POPUP ? p->popup : p->layer)).contents = (__bridge id)image;
         [CATransaction commit];
         CGImageRelease(image);
     });
@@ -165,7 +178,7 @@ int page_frames(double *times, int max) {
 static void CEF_CALLBACK on_accelerated_paint(cef_render_handler_t *h, cef_browser_t *b, cef_paint_element_type_t type, size_t n,
                                               const cef_rect_t *dirty, const cef_accelerated_paint_info_t *info) {
     Page *p = (Page *)h;
-    if (p->closed) { RELEASE(b); return; }
+    if (p->closed || covered) { RELEASE(b); return; }
     IOSurfaceRef from = info->shared_texture_io_surface;
     size_t w = from ? IOSurfaceGetWidth(from) : 0, height = from ? IOSurfaceGetHeight(from) : 0;
     if (!p->pictures && p->window) { drawn = true; valve_works(); }
@@ -177,14 +190,22 @@ static void CEF_CALLBACK on_accelerated_paint(cef_render_handler_t *h, cef_brows
     @autoreleasepool {
         static id<MTLCommandQueue> queue;
         if (!queue) queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+        os_unfair_lock_lock(&page_lock);
         CAMetalLayer *to = (__bridge CAMetalLayer *)p->metal[type == PET_POPUP];
+        os_unfair_lock_unlock(&page_lock);
         if (!to) {
             to = [CAMetalLayer layer];
             to.device = queue.device; to.framebufferOnly = NO; to.opaque = NO; to.pixelFormat = MTLPixelFormatBGRA8Unorm;
             to.contentsGravity = kCAGravityResize; to.drawableSize = CGSizeMake(w, height);
-            p->metal[type == PET_POPUP] = CFBridgingRetain(to);
+            os_unfair_lock_lock(&page_lock);
+            bool wanted = !covered;
+            if (wanted) p->metal[type == PET_POPUP] = CFBridgingRetain(to);
+            os_unfair_lock_unlock(&page_lock);
+            if (!wanted) return;
             CALayer *in = (__bridge CALayer *)(type == PET_POPUP ? p->popup : p->layer);
-            dispatch_async(dispatch_get_main_queue(), ^{ if (!p->closed) { [in insertSublayer:to atIndex:0]; place(p); } });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (p->metal[type == PET_POPUP] == (__bridge CFTypeRef)to) { [in insertSublayer:to atIndex:0]; place(p); }  // else dropped since
+            });
         }
         if (to.drawableSize.width != w || to.drawableSize.height != height) to.drawableSize = CGSizeMake(w, height);
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:height mipmapped:NO];
@@ -264,11 +285,12 @@ static void view_changed(PageView *v, bool sized) {
     if (i.methodSignature.methodReturnLength == sizeof(id)) { void *none = NULL; [i setReturnValue:&none]; }
 }
 @end
+static void show_or_hide(Page *p);
 static void window_changed(Window *w, int what) {
     Page *p = w->page;
     if (!p) return;
     if (p->host && what == WINDOW_SIZED) p->host->was_resized(p->host);
-    if (p->host && (what == WINDOW_SHOWN || what == WINDOW_HIDDEN)) p->host->was_hidden(p->host, what == WINDOW_HIDDEN);
+    if (p->host && (what == WINDOW_SHOWN || what == WINDOW_HIDDEN) && !covered) p->host->was_hidden(p->host, what == WINDOW_HIDDEN);
     if (p->host && (what == WINDOW_SHOWN || what == WINDOW_RAISED)) p->host->set_focus(p->host, 1);
     if (what == WINDOW_GONE) {
         p->window = NULL; w->page = NULL; ((__bridge PageView *)p->view).superview = nil;
@@ -278,6 +300,7 @@ static void window_changed(Window *w, int what) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!p->window) return;
         if (what == WINDOW_RAISED || what == WINDOW_SHOWN) [screen.layer addSublayer:(__bridge CALayer *)p->layer];
+        if (covered) show_or_hide(p);
         place(p);
     });
 }
@@ -316,8 +339,25 @@ static void CEF_CALLBACK my_was_hidden(cef_browser_host_t *h, int hidden) {
     Page *p = page_of_client(c);
     if (p) p->hidden = hidden;
     RELEASE(c);
-    their_was_hidden(h, hidden);
-    if (p) dispatch_async(dispatch_get_main_queue(), ^{ place(p); });
+    if (!p || !covered) their_was_hidden(h, hidden);
+    if (p) dispatch_async(dispatch_get_main_queue(), ^{ if (covered) show_or_hide(p); place(p); });
+}
+// Main thread: tells Chromium whether a page is to be seen, by what Steam wants and whether a game covers it.
+static cef_browser_host_t *host_of(Page *p) {  // to be released
+    os_unfair_lock_lock(&page_lock);
+    cef_browser_host_t *h = p->host;
+    if (h) h->base.add_ref(&h->base);
+    os_unfair_lock_unlock(&page_lock);
+    return h;
+}
+static void show_or_hide(Page *p) {
+    cef_browser_host_t *h = host_of(p);
+    if (!h) return;
+    Window *w = p->window;
+    bool hide = covered || (w ? w->flags & W_HIDDEN : p->hidden);
+    (h->was_hidden == my_was_hidden ? their_was_hidden : h->was_hidden)(h, hide);
+    if (!hide) h->invalidate(h, PET_VIEW);  // its picture may be gone
+    RELEASE(h);
 }
 static cef_browser_host_t *CEF_CALLBACK my_get_host(cef_browser_t *b) {
     cef_browser_host_t *h = their_get_host(b);
@@ -333,7 +373,9 @@ static void CEF_CALLBACK my_after_created(cef_life_span_handler_t *self, cef_bro
         p->host = host;  // its reference is kept
         host->set_windowless_frame_rate(host, 60);
         bool shown = !p->window || !(p->window->flags & W_HIDDEN);
-        host->was_hidden(host, !shown);
+        bool under = covered;
+        host->was_hidden(host, !shown || under);
+        if (under) dispatch_async(dispatch_get_main_queue(), ^{ show_or_hide(p); });  // the game may have gone meanwhile
         if (shown && p->window) host->set_focus(host, 1);
     } else RELEASE(host);
     RELEASE(c);
@@ -346,20 +388,18 @@ static void CEF_CALLBACK my_before_close(cef_life_span_handler_t *self, cef_brow
     Page *p = page_of_client(c);
     if (p) {
         p->closed = true;  // render and close callbacks share CEF's UI thread
+        os_unfair_lock_lock(&page_lock);
         cef_browser_host_t *h = p->host;
-        p->host = NULL; p->client = NULL;
+        p->host = NULL;
+        os_unfair_lock_unlock(&page_lock);
+        p->client = NULL;
         if (p->window) p->window->page = NULL;
         p->window = NULL; ((__bridge PageView *)p->view).superview = nil;
         for (int i = 0; i < 128; i++) if (pages[i] == p) pages[i] = NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
             place(p);
             // The page and its ordinary layers stay for late calls, but their large backing stores do not.
-            ((__bridge CALayer *)p->layer).contents = nil;
-            ((__bridge CALayer *)p->popup).contents = nil;
-            for (int i = 0; i < 2; i++) if (p->metal[i]) {
-                [(__bridge CALayer *)p->metal[i] removeFromSuperlayer];
-                CFRelease(p->metal[i]); p->metal[i] = NULL;
-            }
+            drop_pictures(p);
         });
         RELEASE(h);
     }
@@ -585,6 +625,7 @@ static void start_helper(char *const argv[]) {
     [args addObjectsFromArray:@[
         @"--single-process", @"--no-sandbox",  // iOS apps cannot start processes
         @"--js-flags=--jitless",               // nor create new code
+        @"--disable-background-timer-throttling",  // Steam's pages go on under a game (cover)
         @"--use-mock-keychain", @"--disable-breakpad", @"--touch-events=enabled",
         [@"--main-bundle-path=" stringByAppendingString:app],
         [@"--framework-dir-path=" stringByAppendingString:[app stringByAppendingPathComponent:@"Contents/Frameworks/Chromium Embedded Framework.framework"]],
@@ -685,6 +726,92 @@ void cef_host_show(UIView *in, NSString *steam) {
     screen.multipleTouchEnabled = YES;
     [in addSubview:screen];
 }
+// While a game covers Steam, its pages are hidden from Chromium, which stops painting them, and their pictures are dropped. The page that
+// all of Steam's scripts run in is not one of these and goes on: it has the controller, messages, the cloud and what opens the menus.
+static unsigned long long in_use(void) {
+    task_vm_info_data_t v;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) ? 0 : v.phys_footprint >> 20;
+}
+enum { TRIM = 1 << 19 };  // numbers of the messages below; cef_host_type has its own
+static void CEF_CALLBACK trimmed(cef_dev_tools_message_observer_t *o, cef_browser_t *b, int id, int ok, const void *result, size_t n) {
+    if (id >= TRIM && id < TRIM + 2) probe_log("cover: %s %s%.*s", id == TRIM ? "collect garbage" : "memory pressure", ok ? "done" : "refused: ", ok ? 0 : (int)MIN(n, 200), (const char *)result);
+    RELEASE(b);
+}
+// Chromium keeps what it no longer needs until it is told that memory is short. All pages share one process, so telling one is enough.
+// Not Memory.forciblyPurgeJavaScriptMemory: that ends the pages' scripts.
+static void trim(void) {
+    static cef_dev_tools_message_observer_t watch = {.base = {.size = sizeof watch, .add_ref = keep, .release = kept, .has_one_ref = one, .has_at_least_one_ref = one},
+                                                     .on_dev_tools_method_result = trimmed};
+    static cef_registration_t *watching;
+    for (int i = 0; i < 128; i++) {
+        Page *p = pages[i];
+        cef_browser_host_t *h = p && p->window ? host_of(p) : NULL;
+        if (!h) continue;
+        RELEASE(watching);
+        watching = h->add_dev_tools_message_observer(h, &watch);
+        NSString *all[] = {@"{\"id\":%d,\"method\":\"HeapProfiler.collectGarbage\"}", @"{\"id\":%d,\"method\":\"Memory.simulatePressureNotification\",\"params\":{\"level\":\"critical\"}}"};
+        for (int k = 0; k < 2; k++) {
+            NSData *m = [[all[k] stringByReplacingOccurrencesOfString:@"%d" withString:@(TRIM + k).stringValue] dataUsingEncoding:NSUTF8StringEncoding];
+            h->send_dev_tools_message(h, m.bytes, m.length);
+        }
+        RELEASE(h);
+        return;
+    }
+}
+static int composed = 3;   // the last state of cef_host_compose
+static unsigned turn;      // counts what puts off covering
+static bool used = true;   // Steam was on the screen since the last trim
+static void cover(bool on) {
+    if (covered == on) return;
+    covered = on;
+    unsigned long long before = in_use();
+    int n = 0;
+    for (int i = 0; i < 128; i++) {
+        Page *p = pages[i];  // Chromium's thread can take it from the list
+        if (!p || !p->host) continue;
+        n++;
+        show_or_hide(p);
+        if (on) drop_pictures(p);
+    }
+    probe_log("cover: %d pages %s, %llu MB in use", n, on ? "put away" : "back", before);
+    if (!on) {
+        Page *front = [screen pageAt:CGPointMake(page_wide / 2, page_tall / 2)];
+        cef_browser_host_t *h = front && front->window ? host_of(front) : NULL;
+        if (h) h->set_focus(h, 1);
+        RELEASE(h);
+        return;
+    }
+    if (used) trim();
+    used = false;
+    unsigned now = turn;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (now == turn) probe_log("cover: %llu MB in use before, %llu MB after 5 s (the game's own changes included)", before, in_use());
+    });
+}
+static void cover_after(int seconds) {
+    static int never = -1;  // Development only: with Documents/steamstays.txt Steam stays as it is, to compare
+    if (never < 0) never = access([NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:@"steamstays.txt"].fileSystemRepresentation, F_OK) == 0;
+    if (never) return;
+    unsigned now = ++turn;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (now == turn && composed == 0) cover(true); });
+}
+// Any thread: a button that opens Steam's menus went down. Its pages come back at once, before Steam says that it opens one, and go again if it does not.
+void cef_host_wake(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (composed) return;
+        cover(false);
+        cover_after(8);
+    });
+}
+static void cover_for(int state) {
+    if (state == composed) return;
+    composed = state;
+    if (state > 1) used = true;
+    if (state == 0) { cover_after(3); return; }  // Steam passes through states when a game starts and its menus close
+    turn++;
+    cover(false);
+}
 // Main thread. What of Steam is on the screen while a game runs, as SteamOS's compositor has it (controls_composition).
 // Over the game, Steam's page is see-through where it paints nothing.
 void cef_host_compose(int state) {
@@ -700,6 +827,7 @@ void cef_host_compose(int state) {
     w.backgroundColor = over ? UIColor.clearColor : UIColor.blackColor;
     w.windowLevel = UIWindowLevelNormal + (over ? 1.5 : 0);  // the game's is 1, the controls' is 2
     w.userInteractionEnabled = state != 1;
+    cover_for(state);
 }
 void cef_host_fit(void) {
     CGSize s = screen.superview.bounds.size;

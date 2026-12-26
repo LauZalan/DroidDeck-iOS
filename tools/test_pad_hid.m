@@ -7,6 +7,7 @@ extern int SDL_hid_read_timeout(Device *,uint8_t *,size_t,int);
 extern int SDL_hid_close(Device *);
 static unsigned compositions, pages;
 void cef_host_compose(int state) { compositions++; }
+void cef_host_wake(void) {}
 void gamescope_start(UIWindow *w) {}
 void gamescope_compose(bool game, int state) {}
 void steam_page_run(const char *script) { pages++; }
