@@ -402,6 +402,11 @@ typedef enum { STEAM, PAIR, VPN, STIKDEBUG, HOME } Page;
                      row(nil, @"Right trackpad instead of stick", nil, toggle(@"controlsTrackpad")), row(nil, @"Back buttons", nil, toggle(@"controlsBack")),
                      row(nil, @"Vibrate when touched", nil, toggle(@"controlsTap")), row(nil, @"Rumble", nil, toggle(@"controlsRumble"))]) space:12];
 
+    [self add:[self title:@"Memory"] space:8];
+    [self add:card(@[row(nil, @"Video memory games are told of", @"Less can keep a game from filling the memory. From its next start", pick(@"memoryVideo", @[@"Automatic", @"512 MB", @"768 MB", @"1 GB"], @[@0, @512, @768, @1024])),
+                     row(nil, @"Swap space for 32-bit games", @"More room, but some games may freeze for seconds. From their next start", toggle(@"memorySwap32")),
+                     row(nil, @"Trim Steam's graphics memory", @"Experimental. From the next start of Steam", toggle(@"memorySteam"))]) space:12];
+
     [self add:[self title:@"Help"] space:8];
     UIButton *share = [self link:@"Share" does:^{ [self shareLog]; }];
     UIButton *anew = [self link:@"Reset" does:^{}];

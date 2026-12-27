@@ -155,6 +155,21 @@ bool game_start(NSString *prefix, NSString *program, NSString *arguments, NSStri
 extern NSDictionary *proton_settings(NSString *script, char *const given[], NSMutableArray *arguments);  // Proton.m
 static const char *value(char *const env[], const char *name);
 extern bool gamescope_size(const char *app, int *w, int *h);  // Gamescope.m
+// What the player chose under Memory (Setup.m). Wine's lower half reads these from a file of one game's settings, which counts before Documents/madeira.cfg.
+static size_t memory_settings(NSMutableDictionary *settings, char *const env[]) {
+    size_t video = [NSUserDefaults.standardUserDefaults integerForKey:@"memoryVideo"];
+    bool swap = [NSUserDefaults.standardUserDefaults boolForKey:@"memorySwap32"];
+    if (value(env, "MADEIRA_CFG_GAME") || (!video && !swap)) return video;
+    NSMutableString *all = [NSMutableString new];
+    if (video) [all appendFormat:@"vram-mb = %zu\n", video];  // Direct3D 10 and 11
+    if (swap) [all appendString:@"swap-wow64 = 1\n"];
+    NSString *file = [NSTemporaryDirectory() stringByAppendingPathComponent:@"memory.cfg"];
+    if ([all writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil]) settings[@"MADEIRA_CFG_GAME"] = file;
+    else probe_log("game: the memory settings could not be written");
+    if (video && !value(env, "DXMT_MAX_VRAM_MB")) settings[@"DXMT_MAX_VRAM_MB"] = @(video).stringValue;  // Direct3D 9
+    note_to_share("memory settings: %zu MB of video memory (0: automatic), swap space for 32-bit games %d", video, swap);
+    return video;
+}
 static char *const *with_settings(NSString *script, char *const env[], NSMutableString *arguments, NSString *beside) {
     NSMutableArray *more = [NSMutableArray new];
     NSMutableDictionary *settings = [proton_settings(script, env, more) mutableCopy];
@@ -164,8 +179,9 @@ static char *const *with_settings(NSString *script, char *const env[], NSMutable
         if (!settings[@"VKD3D_FEATURE_LEVEL"] && !value(env, "VKD3D_FEATURE_LEVEL")) settings[@"VKD3D_FEATURE_LEVEL"] = @"12_0";  // all but tiled resources, which are asked for apart
     }
     // Graphics memory is the phone's own, and iOS ends the app at its limit. Told of all of it, Unreal under Direct3D 12 (Severed Steel) fills past that before its menu. A choice in the launch options stays.
+    size_t chosen = memory_settings(settings, env);
     if (!value(env, "DXVK_CONFIG") && !value(env, "DXVK_CONFIG_FILE")) {
-        size_t video = MAX(((os_proc_available_memory() >> 20) / 3 + 128) / 256, 2) * 256;
+        size_t video = chosen ?: MAX(((os_proc_available_memory() >> 20) / 3 + 128) / 256, 2) * 256;
         settings[@"DXVK_CONFIG"] = [NSString stringWithFormat:@"dxgi.maxDeviceMemory = %zu; dxgi.maxSharedMemory = %zu", video, video];
     }
     // A game that ships dgVoodoo for DirectDraw (Syberia) crashes in it on our Direct3D 11, and Wine's own DirectDraw runs it. A choice in the launch options stays.

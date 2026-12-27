@@ -591,6 +591,14 @@ static void start_helper(char *const argv[]) {
         [@"--log-file=" stringByAppendingString:[documents stringByAppendingPathComponent:@"cef.log"]]]];
     [args addObjectsFromArray:on_chip ? @[@"--use-angle=metal", @"--ignore-gpu-blocklist"]
                                       : @[@"--disable-gpu", @"--disable-gpu-compositing", @"--disable-software-rasterizer"]];
+    // Chromium drops pictures and tiles that it has not used lately, as DroidDeck on Android has it. Valve's own list of features stays: only the last one counts.
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"memorySteam"]) {
+        NSString *name = @"--enable-features=", *more = @"PurgeOldCacheEntriesOnTimer,PruneOldTransferCacheEntries,ReclaimPrepaintTilesWhenIdle,ReclaimOldPrepaintTiles,ReclaimResourcesDelayedFlushInBackground";
+        NSUInteger at = [args indexOfObjectWithOptions:NSEnumerationReverse passingTest:^BOOL(NSString *s, NSUInteger i, BOOL *stop) { return [s hasPrefix:name]; }];
+        if (at == NSNotFound) [args addObject:[name stringByAppendingString:more]];
+        else args[at] = [args[at] stringByAppendingFormat:@"%@%@", args[at].length > name.length ? @"," : @"", more];
+        probe_log("helper: %s", args[at == NSNotFound ? args.count - 1 : at].UTF8String);
+    }
     // Development only: more arguments, one per line; a line starting with "!" removes the argument that follows it.
     NSString *more = [NSString stringWithContentsOfFile:[documents stringByAppendingPathComponent:@"cefargs.txt"] encoding:NSUTF8StringEncoding error:nil];
     for (NSString *s in [more componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
