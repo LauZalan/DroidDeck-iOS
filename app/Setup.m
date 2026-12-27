@@ -134,10 +134,10 @@ typedef enum { STEAM, PAIR, VPN, STIKDEBUG, HOME } Page;
 @property(nonatomic) UIView *splash;
 @property(nonatomic) UILabel *doing, *amount;  // what is being done while Steam starts, and how far the download is
 @property(nonatomic) UIProgressView *bar;
-@property(nonatomic) NSString *problem, *drawn, *copied;
+@property(nonatomic) NSString *problem, *drawn, *copied, *lent;
 @property(nonatomic) NSTimer *watch;
 @property(nonatomic) int vpn;  // 1 on, 0 off, -1 not known yet
-@property(nonatomic) bool busy, copying, started, starting, asking, broken, looking;
+@property(nonatomic) bool busy, copying, lending, started, starting, asking, broken, looking;
 @end
 @implementation Setup
 // On a phone upright, as the apps it leads to are, and on an iPad however it is held. Lying down like Steam while Steam starts.
@@ -212,6 +212,7 @@ typedef enum { STEAM, PAIR, VPN, STIKDEBUG, HOME } Page;
 - (void)wait {
     __block int turn = 0;
     self.watch = [NSTimer scheduledTimerWithTimeInterval:.25 repeats:YES block:^(NSTimer *t) {
+        if (self.lending) return;
         if (shell_unlocked() && valve_here() && windows_here()) [self start];
         else if (++turn % 8 == 0) [self look];
     }];
@@ -293,7 +294,7 @@ typedef enum { STEAM, PAIR, VPN, STIKDEBUG, HOME } Page;
     Page page = [self page];
     bool vpnApp = can_open(@"clashmi://"), profile = [SAVED boolForKey:@"vpnProfile"];
     // Drawn anew only when something is different, so that an open menu stays
-    NSString *now = [NSString stringWithFormat:@"%d %d %d %d %d %d %d %d %d %@ %@ %@", page, self.busy, vpnApp, profile, self.vpn, [self own], [self stikdebug], self.broken, self.copying, self.problem, self.copied, own_games()];
+    NSString *now = [NSString stringWithFormat:@"%d %d %d %d %d %d %d %d %d %d %@ %@ %@ %@", page, self.busy, vpnApp, profile, self.vpn, [self own], [self stikdebug], self.broken, self.copying, self.lending, self.problem, self.copied, self.lent, own_games()];
     if ([now isEqual:self.drawn]) return;
     self.drawn = now;
     for (UIStackView *s in @[self.content, self.bottom]) for (UIView *v in s.arrangedSubviews) [v removeFromSuperview];
@@ -403,9 +404,20 @@ typedef enum { STEAM, PAIR, VPN, STIKDEBUG, HOME } Page;
                      row(nil, @"Vibrate when touched", nil, toggle(@"controlsTap")), row(nil, @"Rumble", nil, toggle(@"controlsRumble"))]) space:12];
 
     [self add:[self title:@"Memory"] space:8];
-    [self add:card(@[row(nil, @"Video memory games are told of", @"Less can keep a game from filling the memory. From its next start", pick(@"memoryVideo", @[@"Automatic", @"512 MB", @"768 MB", @"1 GB"], @[@0, @512, @768, @1024])),
+    NSMutableArray *memory = [NSMutableArray arrayWithArray:@[row(nil, @"Video memory games are told of", @"Less can keep a game from filling the memory. From its next start", pick(@"memoryVideo", @[@"Automatic", @"512 MB", @"768 MB", @"1 GB"], @[@0, @512, @768, @1024])),
                      row(nil, @"Swap space for 32-bit games", @"More room, but some games may freeze for seconds. From their next start", toggle(@"memorySwap32")),
-                     row(nil, @"Trim Steam's graphics memory", @"Experimental. From the next start of Steam", toggle(@"memorySteam"))]) space:12];
+                     row(nil, @"Trim Steam's graphics memory", @"Experimental. From the next start of Steam", toggle(@"memorySteam"))]];
+    if (unlock_possible()) {
+        UIButton *test = [self link:@"Test" does:^{}];
+        UIButtonConfiguration *flat = test.configuration; flat.contentInsets = NSDirectionalEdgeInsetsZero; test.configuration = flat;
+        NSMutableArray *sizes = [NSMutableArray new];
+        for (NSNumber *size in @[@512, @1024, @2048]) [sizes addObject:[UIAction actionWithTitle:[NSString stringWithFormat:@"%@ MB", size] image:nil identifier:nil handler:^(UIAction *a) { [self lend:size.intValue]; }]];
+        test.menu = [UIMenu menuWithTitle:@"iOS may close other apps, or this one" children:sizes];
+        test.showsMenuAsPrimaryAction = YES;
+        test.enabled = !self.lending;
+        [memory addObject:row(nil, @"Memory lent by the helper", self.lent ?: @"A test: does iOS let the app have more this way? Changes nothing for games", test)];
+    }
+    [self add:card(memory) space:12];
 
     [self add:[self title:@"Help"] space:8];
     UIButton *share = [self link:@"Share" does:^{ [self shareLog]; }];
@@ -418,7 +430,7 @@ typedef enum { STEAM, PAIR, VPN, STIKDEBUG, HOME } Page;
     anew.showsMenuAsPrimaryAction = YES;
     [self add:card(@[row(nil, @"Log of the last start", @"Without your login name", share), row(nil, @"Set up again", nil, anew)]) space:12];
 
-    if (self.broken) return;
+    if (self.broken || self.lending) return;  // the helper does one thing at a time
     [self.bottom addArrangedSubview:[self button:off ? @"Turn on the VPN" : @"Start Steam" does:^{
         if (off) open_page(@"clashmi://connect");
         else { self.problem = nil; [self go:true]; [self ask]; }
@@ -437,6 +449,17 @@ typedef enum { STEAM, PAIR, VPN, STIKDEBUG, HOME } Page;
 - (void)stop:(NSString *)problem {
     self.problem = problem;
     [self go:false];
+}
+- (void)lend:(int)megabytes {
+    if (self.lending || self.asking || self.starting) return;
+    self.lending = true;
+    self.lent = [NSString stringWithFormat:@"Testing with %d MB", megabytes];
+    [self refresh];
+    lend_test(megabytes, ^(NSString *what) {
+        self.lending = false;
+        self.lent = what;
+        [self refresh];
+    });
 }
 - (void)reset:(bool)steam {
     unlock_forget();

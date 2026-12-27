@@ -6,15 +6,11 @@
 
 extern void shell_note(const char *, ...);
 
-@interface NSExtension : NSObject
-+ (instancetype)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
-- (void)beginExtensionRequestWithInputItems:(NSArray *)items completion:(void (^)(NSUUID *))done;
-@end
-
 static NSString *pairing_file(void) {
     return [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:@"pairing.plist"];
 }
 static NSBundle *helper(void) { return [NSBundle bundleWithPath:[NSBundle.mainBundle.builtInPlugInsPath stringByAppendingPathComponent:@"Unlock.appex"]]; }
+NSString *unlock_helper(void) { return helper().bundleIdentifier; }
 bool in_livecontainer(void) { return getenv("LC_HOME_PATH"); }
 bool unlock_possible(void) {
     if (in_livecontainer()) return false;  // iOS does not know the helper of an app that LiveContainer runs
